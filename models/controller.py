@@ -68,19 +68,25 @@ def chat_chat_post(body: ChatRequest) -> Union[ChatResponse, HTTPValidationError
             "started_at": now,
             "last_message_at": now,
             "messages": [],
+            "destination": None,
+            "budget_eur": None,
         }
-    result = vacation_graph.invoke({"message": body.message})
+    conv = conversations[conversation_id]
+    result = vacation_graph.invoke({
+        "message": body.message,
+        "destination": conv.get("destination"),
+        "budget_eur": conv.get("budget_eur"),
+    })
     reply = result["reply"]
 
-    conversations[conversation_id]["messages"].append(
-        {"role": "user", "content": body.message}
-    )
-    conversations[conversation_id]["messages"].append(
-        {"role": "assistant", "content": reply}
-    )
-    conversations[conversation_id]["last_message_at"] = now
-    conversations[conversation_id]["destination"] = result.get("destination")
-    conversations[conversation_id]["budget_eur"] = result.get("budget_eur")
+    conv["messages"].append({"role": "user", "content": body.message})
+    conv["messages"].append({"role": "assistant", "content": reply})
+    conv["last_message_at"] = now
+
+    if result.get("destination") is not None:
+        conv["destination"] = result["destination"]
+    if result.get("budget_eur") is not None:
+        conv["budget_eur"] = result["budget_eur"]
 
     return ChatResponse(
         conversation_id=conversation_id,

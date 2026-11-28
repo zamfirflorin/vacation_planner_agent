@@ -20,20 +20,21 @@ extractor = model.with_structured_output(ExtractedInfo)
 def extract_node(state: VacationState) -> dict:
     info = extractor.invoke(
         "Extrage destinația și bugetul în EUR din mesaj. "
-        "Dacă un câmp lipsește, lasă-l null.\n\n"
+        "Dacă un câmp nu e în mesaj, lasă-l null.\n\n"
         f"Mesaj: {state['message']}"
     )
 
+    destination = info.destination or state.get("destination")
+    budget_eur = info.budget_eur if info.budget_eur is not None else state.get("budget_eur")
     missing = []
-    if not info.destination:
+    if not destination:
         missing.append("destination")
-    if info.budget_eur is None:
+    if budget_eur is None:
         missing.append("budget_eur")
-    
     return {
-        "destination": info.destination,
-        "budget_eur": info.budget_eur,
-        "missing": missing
+        "destination": destination,
+        "budget_eur": budget_eur,
+        "missing": missing,
     }
 
 def reply_node(state: VacationState) -> dict:

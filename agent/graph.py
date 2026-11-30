@@ -21,13 +21,20 @@ load_dotenv()
 class ExtractedInfo(BaseModel):
     destination: Optional[str] = Field(None, description="Țară sau oraș, dacă e menționat")
     budget_eur: Optional[float] = Field(None, description="Buget în EUR, dacă e menționat")
-    days: Optional[int] = Field(None, description="Numărul de zile de vacanță")
+    days: Optional[int] = Field(
+        None,
+        description="Durata în nopți/zile (ex. „7 nopți” → 7)",
+    )
     period: Optional[str] = Field(
         None, description="Perioada vacanței (ex. septembrie 2026, 10-17 sept)"
     )
     adults: Optional[int] = Field(None, description="Numărul de adulți")
     children: Optional[int] = Field(
-        None, description="Numărul de copii; 0 dacă utilizatorul spune fără copii"
+        None,
+        description=(
+            "Numărul de copii. Folosește 0 dacă userul menționează doar adulții/"
+            "persoanele adulte fără a menționa copii, sau spune explicit fără copii."
+        ),
     )
 
 
@@ -48,10 +55,43 @@ class DateResolve(BaseModel):
     check_out_date: str = Field(..., description="Check-out date YYYY-MM-DD")
 
 
+class HitlTurnResolve(BaseModel):
+    intent: str = Field(
+        ...,
+        description=(
+            "choice = alege/confirmă o variantă din listă; "
+            "question = întrebare / clarificare (de ce nu sunt zboruri, ce include prețul etc.); "
+            "unclear = nu se înțelege"
+        ),
+    )
+    option_number: Optional[int] = Field(
+        None,
+        description=(
+            "Index 1-based în lista de opțiuni (ex. 1 = prima). "
+            "Pentru „ok”/„da”/„prima” folosește 1."
+        ),
+    )
+    flight_number: Optional[int] = Field(
+        None, description="Număr zbor 1-based, dacă e menționat explicit"
+    )
+    hotel_number: Optional[int] = Field(
+        None, description="Număr hotel 1-based, dacă e menționat explicit"
+    )
+    answer: Optional[str] = Field(
+        None,
+        description=(
+            "Dacă intent=question: răspunde clar, pe scurt, în română, folosind "
+            "contextul dat. Dacă intent=unclear: spune ce variante există. "
+            "La intent=choice lasă null."
+        ),
+    )
+
+
 model = ChatGoogleGenerativeAI(model=os.environ["GEMINI_MODEL"])
 extractor = model.with_structured_output(ExtractedInfo)
 location_resolver = model.with_structured_output(LocationResolve)
 date_resolver = model.with_structured_output(DateResolve)
+hitl_resolver = model.with_structured_output(HitlTurnResolve)
 
 
 def _as_int(value: Any) -> Optional[int]:
@@ -91,6 +131,67 @@ def _pick_city_code(location_payload: dict) -> Optional[str]:
         if addr.get("cityCode"):
             return addr["cityCode"]
     return None
+
+
+def _airport_codes(location_payload: dict, city_code: Optional[str]) -> list[str]:
+    """Coduri IATA de încercat pentru zboruri: aeroporturi + city code."""
+    codes: list[str] = []
+    data = (location_payload or {}).get("data") or []
+    for item in data:
+        if str(item.get("subType", "")).upper() != "AIRPORT":
+            continue
+        code = item.get("iataCode")
+        if code and code not in codes:
+            codes.append(str(code))
+    if city_code and city_code not in codes:
+        codes.append(city_code)
+    return codes
+
+
+def _origin_candidates() -> list[str]:
+    primary = os.environ.get("DEFAULT_ORIGIN_IATA", "OTP").strip().upper() or "OTP"
+    # Mock-ul răspunde adesea pe BUH (oraș), nu pe OTP (aeroport)
+    extras = ["BUH", "OTP"]
+    out: list[str] = []
+    for code in [primary, *extras]:
+        if code and code not in out:
+            out.append(code)
+    return out
+
+
+def _search_flights_with_retries(
+    *,
+    dest_codes: list[str],
+    departure_date: str,
+    adults: int,
+    children: int,
+) -> tuple[dict, list[str]]:
+    """Încearcă mai multe origini/destinații până găsește oferte."""
+    notes: list[str] = []
+    last_raw: dict = {"data": []}
+    for origin in _origin_candidates():
+        for dest in dest_codes:
+            raw = search_flights.invoke(
+                {
+                    "origin_location_code": origin,
+                    "destination_location_code": dest,
+                    "departure_date": departure_date,
+                    "adults": adults,
+                    "children": children,
+                }
+            )
+            last_raw = raw if isinstance(raw, dict) else {"error": "invalid"}
+            if last_raw.get("error"):
+                notes.append(f"{origin}→{dest}: {last_raw['error']}")
+                continue
+            offers = last_raw.get("data") or []
+            if offers:
+                notes.append(
+                    f"Zboruri găsite pe ruta {origin}→{dest} ({departure_date})."
+                )
+                return last_raw, notes
+            notes.append(f"{origin}→{dest}: 0 oferte")
+    return last_raw, notes
 
 
 def _resolve_dates(period: Optional[str], days: Optional[int]) -> tuple[str, str]:
@@ -161,13 +262,45 @@ def _summarize_hotels(payload: dict, limit: int = 3) -> list[dict[str, Any]]:
     return options
 
 
+def _format_history(history: list[dict[str, str]] | None, limit: int = 20) -> str:
+    rows = history or []
+    if len(rows) > limit:
+        rows = rows[-limit:]
+    if not rows:
+        return "(gol — început de conversație)"
+    lines: list[str] = []
+    for m in rows:
+        role = (m.get("role") or "user").upper()
+        content = (m.get("content") or "").strip()
+        if content:
+            lines.append(f"{role}: {content}")
+    return "\n".join(lines) if lines else "(gol — început de conversație)"
+
+
 def extract_node(state: VacationState) -> dict:
+    history_text = _format_history(state.get("history"))
+    known = {
+        "destination": state.get("destination"),
+        "budget_eur": state.get("budget_eur"),
+        "days": state.get("days"),
+        "period": state.get("period"),
+        "adults": state.get("adults"),
+        "children": state.get("children"),
+    }
     info = extractor.invoke(
-        "Extrage din mesaj: destinație (oraș/țară), buget EUR, număr zile, "
-        "perioadă (lună/an sau interval), număr adulți, număr copii. "
-        "Dacă un câmp nu e în mesaj, lasă-l null. "
-        "Dacă userul spune că nu sunt copii, pune children=0.\n\n"
-        f"Mesaj: {state['message']}"
+        "Extrage din ÎNTREGUL dialog (istoric + mesajul curent), nu doar din "
+        "ultimul mesaj: destinație (oraș/țară), buget EUR, durată (zile/nopți), "
+        "perioadă (lună/an sau interval), număr adulți, număr copii.\n"
+        "Dacă un câmp a fost spus mai devreme în dialog, completează-l.\n"
+        "Dacă un câmp nu apare nicăieri, lasă-l null.\n"
+        "„7 nopți” / „7 zile” → days=7.\n"
+        "Dacă userul menționează doar adulți (ex. „3 adulți”) și NU menționează "
+        "copii deloc, pune children=0 (nu lăsa null).\n"
+        "Dacă spune explicit fără copii / doar noi adulții → children=0.\n"
+        "Dacă mesajul curent corectează un câmp vechi, folosește valoarea nouă.\n\n"
+        f"Istoric conversație:\n{history_text}\n\n"
+        f"Mesaj curent (user): {state['message']}\n\n"
+        f"Sloturi deja salvate (pot fi incomplete): {known}"
     )
 
     destination = info.destination or state.get("destination")
@@ -180,6 +313,10 @@ def extract_node(state: VacationState) -> dict:
     else:
         children = state.get("children")
 
+    # Dacă știm adulții și nu s-a spus nimic despre copii → 0 (nu mai întrebăm)
+    if adults is not None and children is None:
+        children = 0
+
     missing: list[str] = []
     if not destination:
         missing.append("destination")
@@ -191,9 +328,7 @@ def extract_node(state: VacationState) -> dict:
         missing.append("period")
     if adults is None:
         missing.append("adults")
-    # children: None = necunoscut; 0 = explicit fără copii
-    if children is None:
-        missing.append("children")
+    # children rămâne în missing doar dacă lipsește și adults (caz rar)
 
     return {
         "destination": destination,
@@ -232,16 +367,14 @@ def search_node(state: VacationState) -> dict:
             ),
         }
 
-    origin = os.environ.get("DEFAULT_ORIGIN_IATA", "OTP")
-
-    flights_raw = search_flights.invoke(
-        {
-            "origin_location_code": origin,
-            "destination_location_code": city_code,
-            "departure_date": check_in,
-            "adults": adults,
-            "children": children,
-        }
+    dest_codes = _airport_codes(
+        locations if isinstance(locations, dict) else {}, city_code
+    )
+    flights_raw, flight_notes = _search_flights_with_retries(
+        dest_codes=dest_codes or [city_code],
+        departure_date=check_in,
+        adults=adults,
+        children=children,
     )
 
     hotels_list = search_hotels_by_city.invoke({"city_code": city_code})
@@ -271,8 +404,19 @@ def search_node(state: VacationState) -> dict:
     )
 
     errors = []
-    if isinstance(flights_raw, dict) and flights_raw.get("error"):
-        errors.append(f"zboruri: {flights_raw['error']}")
+    if not flight_options:
+        if isinstance(flights_raw, dict) and flights_raw.get("error"):
+            errors.append(f"zboruri: {flights_raw['error']}")
+        else:
+            errors.append(
+                "zboruri: nicio ofertă după retry pe rute alternative "
+                f"({'; '.join(flight_notes[-4:])})"
+            )
+    elif flight_notes:
+        # păstrăm o notă scurtă dacă am schimbat ruta față de default
+        last = flight_notes[-1]
+        if "găsite" in last and "OTP→" not in last:
+            errors.append(last)
     if isinstance(hotels_list, dict) and hotels_list.get("error"):
         errors.append(f"hoteluri: {hotels_list['error']}")
     if isinstance(hotel_offers_raw, dict) and hotel_offers_raw.get("error"):
@@ -288,7 +432,227 @@ def search_node(state: VacationState) -> dict:
     }
 
 
+def _fmt_price(item: dict[str, Any]) -> str:
+    price = item.get("price")
+    currency = item.get("currency") or "EUR"
+    if price is None:
+        return "preț n/a"
+    return f"~{price} {currency}"
+
+
+def _flight_label(i: int, flight: dict[str, Any]) -> str:
+    return f"Zbor {i} ({_fmt_price(flight)})"
+
+
+def _hotel_label(j: int, hotel: dict[str, Any]) -> str:
+    name = hotel.get("name") or hotel.get("hotel_id") or "Hotel"
+    return f"Hotel {j} — {name} ({_fmt_price(hotel)})"
+
+
+def _build_choice_options(
+    flights: list[dict[str, Any]], hotels: list[dict[str, Any]], limit: int = 6
+) -> list[str]:
+    """Combină zboruri × hoteluri în etichete lizibile pentru UI (HITL)."""
+    options: list[str] = []
+    if flights and hotels:
+        for i, flight in enumerate(flights, 1):
+            for j, hotel in enumerate(hotels, 1):
+                options.append(
+                    f"{_flight_label(i, flight)} + {_hotel_label(j, hotel)}"
+                )
+                if len(options) >= limit:
+                    return options
+        return options
+    if flights:
+        return [
+            _flight_label(i, f)
+            for i, f in enumerate(flights[:limit], 1)
+        ]
+    if hotels:
+        return [
+            _hotel_label(j, h)
+            for j, h in enumerate(hotels[:limit], 1)
+        ]
+    return []
+
+
+def _indices_from_option_label(opt: str) -> tuple[Optional[int], Optional[int]]:
+    """Decode eticheta generată de noi („Zbor 1 + Hotel 2”) → indici 0-based."""
+    fi: Optional[int] = None
+    hi: Optional[int] = None
+    tokens = opt.replace("+", " ").split()
+    for i, tok in enumerate(tokens):
+        lower = tok.lower()
+        if lower == "zbor" and i + 1 < len(tokens) and tokens[i + 1].isdigit():
+            fi = int(tokens[i + 1]) - 1
+        if lower == "hotel" and i + 1 < len(tokens) and tokens[i + 1].isdigit():
+            hi = int(tokens[i + 1]) - 1
+    return fi, hi
+
+
+def parse_user_choice(
+    message: str,
+    pending_options: list[str] | None,
+    *,
+    context: dict[str, Any] | None = None,
+) -> tuple[Optional[int], Optional[int], Optional[str]]:
+    """
+    Interpretează turul HITL prin LLM.
+    Returnează (flight_idx, hotel_idx, eroare_sau_răspuns_întrebare).
+
+    - Alegere reușită: (fi, hi, None)
+    - Întrebare / neclar: (None, None, text de reply) — caller rămâne pe awaiting_approval
+    """
+    text = (message or "").strip()
+    options = pending_options or []
+    if not text:
+        return None, None, "Te rog alege o variantă din listă (sau confirmă cu „ok”)."
+
+    numbered = "\n".join(f"{i}. {opt}" for i, opt in enumerate(options, 1)) or "(niciuna)"
+    ctx = context or {}
+    ctx_lines = [
+        f"Destinație: {ctx.get('destination')}",
+        f"Perioadă: {ctx.get('check_in_date')} → {ctx.get('check_out_date')}",
+        f"City code: {ctx.get('city_code')}",
+        f"Nr. zboruri găsite: {len(ctx.get('flight_options') or [])}",
+        f"Nr. hoteluri găsite: {len(ctx.get('hotel_options') or [])}",
+        f"Notă căutare: {ctx.get('search_error') or conv_search_note(ctx)}",
+        f"Întrebarea pending: {ctx.get('pending_question')}",
+    ]
+
+    try:
+        resolved = hitl_resolver.invoke(
+            "Ești asistentul de vacanțe, în pauză Human-in-the-loop.\n"
+            "Userul poate: (1) alege o variantă, (2) pune o întrebare despre oferte/"
+            "de ce lipsesc zborurile etc., (3) scrie ceva neclar.\n"
+            "Clasează intent=choice|question|unclear.\n"
+            "Pentru choice: completează option_number și/sau flight_number/hotel_number.\n"
+            "Pentru question: scrie în answer un răspuns util (română), pe baza contextului; "
+            "la final amintește pe scurt că tot aștepți o alegere din listă.\n"
+            "Pentru unclear: în answer explică cum să aleagă.\n\n"
+            f"Context:\n" + "\n".join(ctx_lines) + "\n\n"
+            f"Opțiuni:\n{numbered}\n\n"
+            f"Mesaj user: {text}"
+        )
+    except Exception:
+        return None, None, (
+            "Nu am putut interpreta mesajul acum. Poți alege o variantă din listă "
+            "(număr / nume hotel) sau reformula întrebarea."
+        )
+
+    intent = (resolved.intent or "").strip().lower()
+    if intent == "question":
+        ans = (resolved.answer or "").strip() or (
+            "Am căutat oferte, dar uneori mock-ul nu întoarce zboruri pe ruta "
+            "implicită; reîncerc automat pe rute alternative. "
+            "Între timp poți alege un hotel din listă sau spune „ok” pentru prima variantă."
+        )
+        return None, None, ans
+
+    if intent != "choice":
+        ans = (resolved.answer or "").strip() or (
+            "Nu am înțeles. Alege o variantă din listă (ex. „1”, numele hotelului) "
+            "sau „ok” pentru prima, ori pune o întrebare despre oferte."
+        )
+        return None, None, ans
+
+    fi: Optional[int] = None
+    hi: Optional[int] = None
+
+    if resolved.option_number is not None and options:
+        idx = int(resolved.option_number) - 1
+        if 0 <= idx < len(options):
+            fi, hi = _indices_from_option_label(options[idx])
+        else:
+            return None, None, (
+                f"Varianta {resolved.option_number} nu există. "
+                f"Alege între 1 și {len(options)}."
+            )
+
+    if resolved.flight_number is not None:
+        fi = int(resolved.flight_number) - 1
+    if resolved.hotel_number is not None:
+        hi = int(resolved.hotel_number) - 1
+
+    if fi is None and hi is None:
+        return None, None, (
+            "Nu am putut mapa alegerea la un zbor/hotel. "
+            "Spune de ex. numărul variantei, numele hotelului, sau „ok”."
+        )
+
+    return fi, hi, None
+
+
+def conv_search_note(ctx: dict[str, Any]) -> str:
+    flights = ctx.get("flight_options") or []
+    if flights:
+        return "există oferte de zbor"
+    return "nu există oferte de zbor în rezultatul curent"
+
+
+def build_choice_confirmation(
+    conv: dict[str, Any],
+    flight_idx: Optional[int],
+    hotel_idx: Optional[int],
+) -> str:
+    flights = conv.get("flight_options") or []
+    hotels = conv.get("hotel_options") or []
+    lines = [
+        f"Perfect — am înregistrat alegerea pentru {conv.get('destination')} "
+        f"({conv.get('check_in_date')} → {conv.get('check_out_date')}).",
+        "",
+    ]
+    if flight_idx is not None and 0 <= flight_idx < len(flights):
+        f = flights[flight_idx]
+        lines.append(
+            f"Zbor ales: #{flight_idx + 1} — ~{f.get('price')} {f.get('currency')} "
+            f"(id={f.get('id')})"
+        )
+    if hotel_idx is not None and 0 <= hotel_idx < len(hotels):
+        h = hotels[hotel_idx]
+        lines.append(
+            f"Hotel ales: #{hotel_idx + 1} — {h.get('name')} "
+            f"(~{h.get('price')} {h.get('currency')})"
+        )
+    lines.extend(
+        [
+            "",
+            "Itinerariu (draft):",
+            f"- Sosire {conv.get('check_in_date')}: check-in hotel, orientare în oraș",
+            f"- Zilele următoare: activități în {conv.get('destination')}",
+            f"- Plecare {conv.get('check_out_date')}: check-out și transfer aeroport",
+            "",
+            "Dacă vrei, la următorul pas putem detalia pe zile sau valida bugetul.",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def reply_node(state: VacationState) -> dict:
+    # Plan deja confirmat: nu redeschidem HITL
+    if state.get("stage") == "chosen":
+        fi = state.get("selected_flight_idx")
+        hi = state.get("selected_hotel_idx")
+        parts = [
+            f"Planul pentru {state.get('destination')} e deja confirmat "
+            f"({state.get('check_in_date')} → {state.get('check_out_date')})."
+        ]
+        if fi is not None:
+            parts.append(f"Zbor ales: #{int(fi) + 1}.")
+        if hi is not None:
+            parts.append(f"Hotel ales: #{int(hi) + 1}.")
+        parts.append(
+            "Dacă vrei altă combinație, spune explicit "
+            "„Zbor X + Hotel Y”; altfel putem detalia itinerariul pe zile."
+        )
+        return {
+            "reply": " ".join(parts),
+            "stage": "chosen",
+            "status": "completed",
+            "pending_question": None,
+            "pending_options": None,
+        }
+
     missing = state.get("missing") or []
     if missing:
         asks = []
@@ -304,12 +668,25 @@ def reply_node(state: VacationState) -> dict:
             asks.append("cati adulti merg in vacanta")
         if "children" in missing:
             asks.append("cati copii merg in vacanta (0 daca nu sunt)")
-        return {"reply": "Ca sa te ajut, spune-mi: " + " si ".join(asks) + "."}
+        # Clarificare ≠ HITL
+        return {
+            "reply": "Ca sa te ajut, spune-mi: " + " si ".join(asks) + ".",
+            "stage": "collecting",
+            "status": "completed",
+            "pending_question": None,
+            "pending_options": None,
+        }
 
     if state.get("search_error") and not (
         state.get("flight_options") or state.get("hotel_options")
     ):
-        return {"reply": f"Am încercat să caut opțiuni, dar: {state['search_error']}"}
+        return {
+            "reply": f"Am încercat să caut opțiuni, dar: {state['search_error']}",
+            "stage": "collecting",
+            "status": "completed",
+            "pending_question": None,
+            "pending_options": None,
+        }
 
     flights = state.get("flight_options") or []
     hotels = state.get("hotel_options") or []
@@ -343,8 +720,35 @@ def reply_node(state: VacationState) -> dict:
         if state.get("search_error"):
             lines.append(f"\nNotă: {state['search_error']}")
 
-        lines.append("\nSpune-mi care variantă îți place (ex. zbor 1 + hotel 2).")
-        return {"reply": "\n".join(lines)}
+        options = _build_choice_options(flights, hotels)
+        if flights and hotels:
+            question = "Care combinație zbor + hotel o alegi?"
+            hint = (
+                "Alege o variantă din listă (număr, nume hotel, sau confirmă cu „ok” "
+                "pentru prima)."
+            )
+        elif hotels:
+            question = "Care hotel îl alegi? (nu am găsit oferte de zbor)"
+            hint = (
+                "Alege un hotel din listă (ex. „Hotel 1”, numele hotelului, sau „ok”)."
+            )
+        else:
+            question = "Care zbor îl alegi?"
+            hint = "Alege un zbor din listă (ex. „Zbor 1” sau „ok”)."
+        lines.append("")
+        lines.append("Opțiuni de ales:")
+        for n, opt in enumerate(options, 1):
+            lines.append(f"  {n}. {opt}")
+        lines.append(f"\n{hint}")
+
+        # HITL: oprim aici și așteptăm aprobarea explicită
+        return {
+            "reply": "\n".join(lines),
+            "stage": "awaiting_choice",
+            "status": "awaiting_approval",
+            "pending_question": question,
+            "pending_options": options,
+        }
 
     return {
         "reply": (
@@ -353,12 +757,20 @@ def reply_node(state: VacationState) -> dict:
             f"perioadă={state.get('period')}, "
             f"adulți={state.get('adults')}, copii={state.get('children')}. "
             "Urmează căutarea opțiunilor."
-        )
+        ),
+        "stage": "collecting",
+        "status": "completed",
+        "pending_question": None,
+        "pending_options": None,
     }
+
 
 
 def route_after_extract(state: VacationState) -> str:
     if state.get("missing"):
+        return "reply"
+    # După HITL confirmat nu mai căutăm din nou aceleași oferte
+    if state.get("stage") == "chosen":
         return "reply"
     return "search"
 

@@ -1,6 +1,8 @@
 .env
 .venv/
 venv/
+memory/data.json
+memory/data.tmp
 __pycache__/
 *.py[cod]
 *$py.class

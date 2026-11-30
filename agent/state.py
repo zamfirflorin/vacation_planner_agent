@@ -3,6 +3,8 @@ from typing import Any, Optional, TypedDict
 
 class VacationState(TypedDict, total=False):
     message: str
+    # Istoric scurt: [{"role": "user"|"assistant", "content": "..."}, ...]
+    history: list[dict[str, str]]
     destination: Optional[str]
     budget_eur: Optional[float]
     days: Optional[int]

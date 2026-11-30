@@ -9,7 +9,13 @@ import uuid
 from datetime import date, datetime, timezone
 from fastapi import FastAPI, Path, Query, Request
 from fastapi import HTTPException
-from agent.graph import vacation_graph
+from agent.graph import (
+    _build_choice_options,
+    build_choice_confirmation,
+    parse_user_choice,
+    vacation_graph,
+)
+from memory.store import load as load_memory, save as save_memory
 
 from .models import (
     ChatRequest,
@@ -35,6 +41,7 @@ from .models import (
     WeatherForecastResponse,
     Status,
     HistoryMessage,
+    PendingApproval,
     Role,
 )
 
@@ -44,9 +51,12 @@ app = FastAPI(
     version='0.1.0',
 )
 
-conversations: dict[str, dict] = {}
+conversations, preferences_store = load_memory()
 # Memorie pe termen lung: user_id -> listă de preferințe (ex. "preferă zboruri directe")
-preferences_store: dict[str, list[str]] = {}
+
+
+def _persist() -> None:
+    save_memory(conversations, preferences_store)
 
 
 @app.post(
@@ -79,10 +89,106 @@ def chat_chat_post(body: ChatRequest) -> Union[ChatResponse, HTTPValidationError
             "check_out_date": None,
             "flight_options": [],
             "hotel_options": [],
+            "search_error": None,
+            "stage": "collecting",
+            "pending_question": None,
+            "pending_options": None,
+            "selected_flight_idx": None,
+            "selected_hotel_idx": None,
         }
     conv = conversations[conversation_id]
+
+    # --- HITL resume: user răspunde la pending_approval ---
+    if conv.get("stage") == "awaiting_choice":
+        flight_idx, hotel_idx, err = parse_user_choice(
+            body.message,
+            conv.get("pending_options"),
+            context=conv,
+        )
+        if err:
+            # Poate fi „nu am înțeles” SAU răspuns la o întrebare — rămânem pe HITL
+            reply = err
+            status = Status.awaiting_approval
+            pending = PendingApproval(
+                question=conv.get("pending_question")
+                or "Care combinație zbor + hotel o alegi?",
+                options=conv.get("pending_options"),
+            )
+        else:
+            flights = conv.get("flight_options") or []
+            hotels = conv.get("hotel_options") or []
+            if flight_idx is not None and not (0 <= flight_idx < len(flights)):
+                reply = "Indexul de zbor e în afara listelor. Alege din nou."
+                status = Status.awaiting_approval
+                pending = PendingApproval(
+                    question=conv.get("pending_question") or "Alege o variantă",
+                    options=conv.get("pending_options"),
+                )
+            elif hotel_idx is not None and not (0 <= hotel_idx < len(hotels)):
+                reply = "Indexul de hotel e în afara listelor. Alege din nou."
+                status = Status.awaiting_approval
+                pending = PendingApproval(
+                    question=conv.get("pending_question") or "Alege o variantă",
+                    options=conv.get("pending_options"),
+                )
+            else:
+                conv["selected_flight_idx"] = flight_idx
+                conv["selected_hotel_idx"] = hotel_idx
+                conv["stage"] = "chosen"
+                conv["pending_question"] = None
+                conv["pending_options"] = None
+                reply = build_choice_confirmation(conv, flight_idx, hotel_idx)
+                status = Status.completed
+                pending = None
+
+        conv["messages"].append({"role": "user", "content": body.message})
+        conv["messages"].append({"role": "assistant", "content": reply})
+        conv["last_message_at"] = now
+        _persist()
+        return ChatResponse(
+            conversation_id=conversation_id,
+            user_id=body.user_id,
+            reply=reply,
+            status=status,
+            pending_approval=pending,
+        )
+
+    # --- Re-alegere după confirmare (fără căutare nouă) ---
+    if conv.get("stage") == "chosen":
+        options = _build_choice_options(
+            conv.get("flight_options") or [],
+            conv.get("hotel_options") or [],
+        )
+        flight_idx, hotel_idx, err = parse_user_choice(
+            body.message, options, context=conv
+        )
+        if not err and (flight_idx is not None or hotel_idx is not None):
+            if flight_idx is not None:
+                conv["selected_flight_idx"] = flight_idx
+            if hotel_idx is not None:
+                conv["selected_hotel_idx"] = hotel_idx
+            reply = build_choice_confirmation(
+                conv,
+                conv.get("selected_flight_idx"),
+                conv.get("selected_hotel_idx"),
+            )
+            conv["messages"].append({"role": "user", "content": body.message})
+            conv["messages"].append({"role": "assistant", "content": reply})
+            conv["last_message_at"] = now
+            _persist()
+            return ChatResponse(
+                conversation_id=conversation_id,
+                user_id=body.user_id,
+                reply=reply,
+                status=Status.completed,
+                pending_approval=None,
+            )
+
+    # --- Flux normal: extract → (search) → reply ---
     result = vacation_graph.invoke({
         "message": body.message,
+        # mesajele deja salvate (fără turul curent — ăla e în `message`)
+        "history": list(conv.get("messages") or []),
         "destination": conv.get("destination"),
         "adults": conv.get("adults"),
         "children": conv.get("children"),
@@ -90,8 +196,13 @@ def chat_chat_post(body: ChatRequest) -> Union[ChatResponse, HTTPValidationError
         "days": conv.get("days"),
         "budget_eur": conv.get("budget_eur"),
         "city_code": conv.get("city_code"),
+        "check_in_date": conv.get("check_in_date"),
+        "check_out_date": conv.get("check_out_date"),
         "flight_options": conv.get("flight_options") or [],
         "hotel_options": conv.get("hotel_options") or [],
+        "stage": conv.get("stage") or "collecting",
+        "selected_flight_idx": conv.get("selected_flight_idx"),
+        "selected_hotel_idx": conv.get("selected_hotel_idx"),
     })
     reply = result["reply"]
 
@@ -109,22 +220,45 @@ def chat_chat_post(body: ChatRequest) -> Union[ChatResponse, HTTPValidationError
         "city_code",
         "check_in_date",
         "check_out_date",
+        "stage",
+        "pending_question",
+        "search_error",
     ):
-        if result.get(key) is not None:
+        if key in result and result.get(key) is not None:
             conv[key] = result[key]
+    if "search_error" in result and result.get("search_error") is None:
+        conv["search_error"] = None
+
+    # pending_options poate fi None explicit (ieșire din HITL pe alte ramuri)
+    if "pending_options" in result:
+        conv["pending_options"] = result.get("pending_options")
 
     if result.get("flight_options") is not None:
         conv["flight_options"] = result["flight_options"]
     if result.get("hotel_options") is not None:
         conv["hotel_options"] = result["hotel_options"]
 
+    status_raw = result.get("status") or "completed"
+    if status_raw == "awaiting_approval":
+        status = Status.awaiting_approval
+        pending = PendingApproval(
+            question=result.get("pending_question")
+            or "Care combinație zbor + hotel o alegi?",
+            options=result.get("pending_options"),
+        )
+    else:
+        status = Status.completed
+        pending = None
+
+    _persist()
     return ChatResponse(
         conversation_id=conversation_id,
         user_id=body.user_id,
         reply=reply,
-        status=Status.completed,
-        pending_approval=None,
+        status=status,
+        pending_approval=pending,
     )
+
 
 
 
@@ -217,6 +351,7 @@ def delete_user_preferences_users__user_id__preferences_delete(
     Delete User Preferences
     """
     preferences_store[user_id] = []
+    _persist()
     return UsersUserIdPreferencesDeleteResponse()
 
 

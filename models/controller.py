@@ -70,12 +70,28 @@ def chat_chat_post(body: ChatRequest) -> Union[ChatResponse, HTTPValidationError
             "messages": [],
             "destination": None,
             "budget_eur": None,
+            "adults": None,
+            "children": None,
+            "days": None,
+            "period": None,
+            "city_code": None,
+            "check_in_date": None,
+            "check_out_date": None,
+            "flight_options": [],
+            "hotel_options": [],
         }
     conv = conversations[conversation_id]
     result = vacation_graph.invoke({
         "message": body.message,
         "destination": conv.get("destination"),
+        "adults": conv.get("adults"),
+        "children": conv.get("children"),
+        "period": conv.get("period"),
+        "days": conv.get("days"),
         "budget_eur": conv.get("budget_eur"),
+        "city_code": conv.get("city_code"),
+        "flight_options": conv.get("flight_options") or [],
+        "hotel_options": conv.get("hotel_options") or [],
     })
     reply = result["reply"]
 
@@ -83,10 +99,24 @@ def chat_chat_post(body: ChatRequest) -> Union[ChatResponse, HTTPValidationError
     conv["messages"].append({"role": "assistant", "content": reply})
     conv["last_message_at"] = now
 
-    if result.get("destination") is not None:
-        conv["destination"] = result["destination"]
-    if result.get("budget_eur") is not None:
-        conv["budget_eur"] = result["budget_eur"]
+    for key in (
+        "destination",
+        "budget_eur",
+        "adults",
+        "children",
+        "days",
+        "period",
+        "city_code",
+        "check_in_date",
+        "check_out_date",
+    ):
+        if result.get(key) is not None:
+            conv[key] = result[key]
+
+    if result.get("flight_options") is not None:
+        conv["flight_options"] = result["flight_options"]
+    if result.get("hotel_options") is not None:
+        conv["hotel_options"] = result["hotel_options"]
 
     return ChatResponse(
         conversation_id=conversation_id,
@@ -95,6 +125,7 @@ def chat_chat_post(body: ChatRequest) -> Union[ChatResponse, HTTPValidationError
         status=Status.completed,
         pending_approval=None,
     )
+
 
 
 

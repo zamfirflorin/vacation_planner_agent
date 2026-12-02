@@ -130,11 +130,50 @@ def search_hotel_offers(
         return {"error": str(e)}
 
 
+@tool
+def search_travel_guide(query: str, destination: str = "") -> dict:
+    """Caută în ghidurile turistice Wikivoyage (RAG) informații STABLE despre o destinație:
+    cartiere, transport local, get in/get around, sfaturi de siguranță, atmosferă.
+
+    NU folosi pentru prețuri de zbor/hotel, disponibilitate, meteo sau politici de
+    anulare / asigurări de agenție — acelea nu sunt în corpus.
+
+    Parametri:
+    - query: întrebarea sau tema (ex. 'neighbourhoods to stay', 'Heathrow to centre')
+    - destination: orașul (ex. Barcelona, London, Bangkok) — filtrează metadata
+    """
+    try:
+        from rag.retriever import citation_footer, format_context, retrieve
+
+        hits = retrieve(query, destination=destination or None, top_k=4)
+        return {
+            "destination": destination or None,
+            "hits": [
+                {
+                    "section": h.get("section"),
+                    "destination": h.get("destination_title"),
+                    "text": h.get("text"),
+                    "source_url": h.get("source_url"),
+                    "score": h.get("score"),
+                }
+                for h in hits
+            ],
+            "context": format_context(hits),
+            "citations": citation_footer(hits),
+            "in_corpus": bool(hits),
+        }
+    except FileNotFoundError as e:
+        return {"error": str(e), "in_corpus": False}
+    except Exception as e:
+        return {"error": str(e), "in_corpus": False}
+
+
 TOOLS = [
     search_locations,
     search_flights,
     search_hotels_by_city,
     search_hotel_offers,
+    search_travel_guide,
 ]
 
 

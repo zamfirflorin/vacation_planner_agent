@@ -3,6 +3,7 @@ langgraph
 langchain
 langchain-core
 langchain-google-genai
+numpy>=1.26
 orjson>=3.9.7
 httpx>=0.25.0
 tenacity>=8.0.0

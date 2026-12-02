@@ -13,6 +13,7 @@ from tools.tools import (
     search_hotel_offers,
     search_hotels_by_city,
     search_locations,
+    search_travel_guide,
 )
 
 load_dotenv()
@@ -55,6 +56,35 @@ class DateResolve(BaseModel):
     check_out_date: str = Field(..., description="Check-out date YYYY-MM-DD")
 
 
+class TurnIntent(BaseModel):
+    kind: str = Field(
+        ...,
+        description=(
+            "trip = planificare vacanță (zbor/hotel/buget/itinerariu); "
+            "guide = întrebare din ghid (cartiere, transport local, get in, siguranță, atmosferă); "
+            "hybrid = și ghid static, și date dinamice (ex. transport local + preț zbor); "
+            "out_of_corpus = cerere în afara corpusului (politici anulare hotel, asigurări "
+            "de agenție, prețuri live fără tool etc.)"
+        ),
+    )
+    destination: Optional[str] = Field(
+        None, description="Orașul relevant (Barcelona, London, Rome, …)"
+    )
+    guide_query: Optional[str] = Field(
+        None, description="Reformulare scurtă EN/RO a părții de ghid pentru retrieval"
+    )
+    needs_flight_price: bool = Field(
+        False, description="True dacă userul cere un preț concret de zbor"
+    )
+    flight_origin: Optional[str] = Field(
+        None, description="Cod IATA origine dacă e menționat (ex. KIV, BUH)"
+    )
+    flight_date: Optional[str] = Field(
+        None, description="Data plecării YYYY-MM-DD dacă e menționată"
+    )
+    adults: Optional[int] = Field(None, description="Adulți pentru zbor, dacă e menționat")
+
+
 class HitlTurnResolve(BaseModel):
     intent: str = Field(
         ...,
@@ -92,6 +122,7 @@ extractor = model.with_structured_output(ExtractedInfo)
 location_resolver = model.with_structured_output(LocationResolve)
 date_resolver = model.with_structured_output(DateResolve)
 hitl_resolver = model.with_structured_output(HitlTurnResolve)
+intent_router = model.with_structured_output(TurnIntent)
 
 
 def _as_int(value: Any) -> Optional[int]:
@@ -101,6 +132,26 @@ def _as_int(value: Any) -> Optional[int]:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _llm_text(response: Any) -> str:
+    content = getattr(response, "content", None)
+    if content is None:
+        return str(response)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for p in content:
+            if isinstance(p, str):
+                parts.append(p)
+            elif isinstance(p, dict) and p.get("text"):
+                parts.append(str(p["text"]))
+            else:
+                t = getattr(p, "text", None)
+                parts.append(str(t if t is not None else p))
+        return "\n".join(parts)
+    return str(content)
 
 
 def _resolve_location_keyword(destination: str) -> str:
@@ -260,6 +311,187 @@ def _summarize_hotels(payload: dict, limit: int = 3) -> list[dict[str, Any]]:
             }
         )
     return options
+
+
+def classify_node(state: VacationState) -> dict:
+    history_text = _format_history(state.get("history"))
+    intent = intent_router.invoke(
+        "Clasează mesajul userului pentru un asistent de vacanțe.\n"
+        "Corpus RAG = ghiduri Wikivoyage pentru: Paris, Rome, Barcelona, London, "
+        "New York City, Tokyo, Bangkok, Dubai, Sydney, Cairo "
+        "(cartiere, get in/around, siguranță, atmosferă — NU prețuri live, "
+        "NU politici de anulare hotel, NU asigurări de agenție).\n"
+        "kind=trip dacă planifică o vacanță / completează sloturi (buget, zile, "
+        "adulți, perioadă) / cere oferte zbor+hotel.\n"
+        "kind=guide dacă întreabă doar din ghid (zone, transport local, vize din ghid, "
+        "siguranță), fără planificare de rezervare.\n"
+        "kind=hybrid dacă amestecă ghid + preț dinamic de zbor/hotel.\n"
+        "kind=out_of_corpus dacă cere ceva pe care corpusul nu îl acoperă "
+        "(anulare hotel, asigurare recomandată de agenție).\n"
+        "Dacă istoricul arată o planificare în curs și mesajul e un răspuns scurt "
+        "la clarificări → kind=trip.\n\n"
+        f"Stage curent: {state.get('stage')}\n"
+        f"Istoric:\n{history_text}\n\n"
+        f"Mesaj: {state['message']}"
+    )
+    return {
+        "intent_kind": (intent.kind or "trip").strip().lower(),
+        "destination": intent.destination or state.get("destination"),
+        "guide_query": intent.guide_query,
+        "needs_flight_price": bool(intent.needs_flight_price),
+        "flight_origin": intent.flight_origin,
+        "flight_date": intent.flight_date,
+        "adults": _as_int(intent.adults)
+        if intent.adults is not None
+        else state.get("adults"),
+    }
+
+
+def rag_node(state: VacationState) -> dict:
+    """Răspuns bazat pe Wikivoyage + citări; recunoaște limitele corpusului."""
+    kind = (state.get("intent_kind") or "guide").lower()
+    destination = state.get("destination")
+    query = state.get("guide_query") or state.get("message") or ""
+
+    if kind == "out_of_corpus":
+        reply = (
+            "Nu pot răspunde la asta din sursele mele. Corpusul Wikivoyage nu conține "
+            "politici de anulare ale hotelurilor individuale, nici recomandări de "
+            "asigurare „de agenție”. Verifică termenii rezervării și un asigurător/"
+            "site oficial. Nu inventez o politică sau un produs de asigurare.\n\n"
+            "Surse consultate pentru limite: ghidurile Wikivoyage ale destinațiilor "
+            "din proiect (CC BY-SA)."
+        )
+        return {
+            "reply": reply,
+            "status": "completed",
+            "stage": state.get("stage") or "collecting",
+            "pending_question": None,
+            "pending_options": None,
+        }
+
+    guide = search_travel_guide.invoke(
+        {"query": query, "destination": destination or ""}
+    )
+    context = ""
+    citations = ""
+    if isinstance(guide, dict):
+        if guide.get("error"):
+            context = f"(eroare retrieval: {guide['error']})"
+        else:
+            context = guide.get("context") or ""
+            citations = guide.get("citations") or ""
+
+    prompt = (
+        "Răspunde în română, pe baza EXCLUSIV a contextului Wikivoyage de mai jos.\n"
+        "Citează sursa (Wikivoyage + URL) la final.\n"
+        "Dacă contextul e gol / nu acoperă întrebarea (ex. vize detaliate lipsă din "
+        "ghidul orașului), spune clar limita corpusului și unde ar putea verifica "
+        "userul (articolul de țară, ambasadă) — nu inventa reguli concrete.\n"
+        "Nu inventa prețuri de zbor/hotel.\n\n"
+        f"Destinație: {destination}\n"
+        f"Întrebare: {state.get('message')}\n\n"
+        f"Context:\n{context}\n\n"
+        f"{citations}"
+    )
+    text = _llm_text(model.invoke(prompt))
+    if citations and "wikivoyage" not in text.lower():
+        text = f"{text.rstrip()}\n\n{citations}"
+    return {
+        "reply": text,
+        "status": "completed",
+        "stage": state.get("stage") or "collecting",
+        "pending_question": None,
+        "pending_options": None,
+    }
+
+
+def hybrid_node(state: VacationState) -> dict:
+    """Ghid (RAG) + eventual preț zbor din tool — distinge static vs dinamic."""
+    destination = state.get("destination") or ""
+    query = state.get("guide_query") or state.get("message") or ""
+    guide = search_travel_guide.invoke(
+        {"query": query, "destination": destination}
+    )
+    guide_ctx = ""
+    citations = ""
+    if isinstance(guide, dict):
+        guide_ctx = guide.get("context") or guide.get("error") or ""
+        citations = guide.get("citations") or ""
+
+    flight_block = ""
+    if state.get("needs_flight_price"):
+        origin = (state.get("flight_origin") or "KIV").upper()
+        keyword = _resolve_location_keyword(destination)
+        locations = search_locations.invoke({"keyword": keyword})
+        city_code = _pick_city_code(locations if isinstance(locations, dict) else {})
+        dep = state.get("flight_date") or (date.today() + timedelta(days=30)).isoformat()
+        adults = int(state.get("adults") or 1)
+        dest_codes = _airport_codes(
+            locations if isinstance(locations, dict) else {}, city_code
+        ) or ([city_code] if city_code else [])
+
+        flights_raw: dict = {"data": []}
+        route_used = ""
+        origins = [origin, *[c for c in _origin_candidates() if c != origin]]
+        for o in origins:
+            for dest in dest_codes:
+                raw = search_flights.invoke(
+                    {
+                        "origin_location_code": o,
+                        "destination_location_code": dest,
+                        "departure_date": dep,
+                        "adults": adults,
+                        "children": 0,
+                    }
+                )
+                if isinstance(raw, dict) and (raw.get("data") or []):
+                    flights_raw = raw
+                    route_used = f"{o}→{dest}"
+                    break
+                flights_raw = raw if isinstance(raw, dict) else {"data": []}
+            if route_used:
+                break
+
+        options = _summarize_flights(flights_raw)
+        if options:
+            lines = [
+                f"Prețuri zbor (tool mock, {route_used}, {dep}, {adults} adult(i)) "
+                "— date DINAMICE, nu din ghid:"
+            ]
+            for i, f in enumerate(options, 1):
+                lines.append(
+                    f"  {i}. ~{f.get('price')} {f.get('currency')} (id={f.get('id')})"
+                )
+            flight_block = "\n".join(lines)
+        else:
+            flight_block = (
+                f"Am apelat tool-ul de zboruri (origine preferată {origin}, "
+                f"dest={dest_codes}, data={dep}), dar nu am primit oferte. "
+                "Nu inventez un preț."
+            )
+
+    prompt = (
+        "Răspunde în română. Separă clar:\n"
+        "1) Informații din ghid (transport local etc.) — doar din context, cu citare "
+        "Wikivoyage.\n"
+        "2) Prețul zborului — doar din blocul tool; dacă lipsește, spune asta.\n"
+        "Nu amesteca sursele.\n\n"
+        f"Întrebare: {state.get('message')}\n\n"
+        f"Context ghid:\n{guide_ctx}\n\n"
+        f"{citations}\n\n"
+        f"Rezultat tool zboruri:\n{flight_block or '(necunoscut)'}"
+    )
+    text = _llm_text(model.invoke(prompt))
+    if citations and "wikivoyage" not in text.lower():
+        text = f"{text.rstrip()}\n\n{citations}"
+    return {
+        "reply": text,
+        "status": "completed",
+        "stage": state.get("stage") or "collecting",
+        "pending_question": None,
+        "pending_options": None,
+    }
 
 
 def _format_history(history: list[dict[str, str]] | None, limit: int = 20) -> str:
@@ -766,6 +998,17 @@ def reply_node(state: VacationState) -> dict:
 
 
 
+def route_after_classify(state: VacationState) -> str:
+    kind = (state.get("intent_kind") or "trip").lower()
+    if kind == "guide":
+        return "rag"
+    if kind == "out_of_corpus":
+        return "rag"
+    if kind == "hybrid":
+        return "hybrid"
+    return "extract"
+
+
 def route_after_extract(state: VacationState) -> str:
     if state.get("missing"):
         return "reply"
@@ -777,10 +1020,24 @@ def route_after_extract(state: VacationState) -> str:
 
 def build_graph():
     graph = StateGraph(VacationState)
+    graph.add_node("classify", classify_node)
+    graph.add_node("rag", rag_node)
+    graph.add_node("hybrid", hybrid_node)
     graph.add_node("extract", extract_node)
     graph.add_node("search", search_node)
     graph.add_node("reply", reply_node)
-    graph.add_edge(START, "extract")
+    graph.add_edge(START, "classify")
+    graph.add_conditional_edges(
+        "classify",
+        route_after_classify,
+        {
+            "rag": "rag",
+            "hybrid": "hybrid",
+            "extract": "extract",
+        },
+    )
+    graph.add_edge("rag", END)
+    graph.add_edge("hybrid", END)
     graph.add_conditional_edges(
         "extract",
         route_after_extract,

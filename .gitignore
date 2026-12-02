@@ -3,6 +3,9 @@
 venv/
 memory/data.json
 memory/data.tmp
+# corpus RAG regenerabil cu: python -m rag.ingest
+rag/data/embeddings.npy
+rag/data/chunks.json
 __pycache__/
 *.py[cod]
 *$py.class

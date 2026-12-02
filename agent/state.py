@@ -5,6 +5,12 @@ class VacationState(TypedDict, total=False):
     message: str
     # Istoric scurt: [{"role": "user"|"assistant", "content": "..."}, ...]
     history: list[dict[str, str]]
+    # trip | guide | hybrid | out_of_corpus
+    intent_kind: str
+    guide_query: Optional[str]
+    needs_flight_price: bool
+    flight_origin: Optional[str]
+    flight_date: Optional[str]
     destination: Optional[str]
     budget_eur: Optional[float]
     days: Optional[int]
